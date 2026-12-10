@@ -19,9 +19,10 @@ services:
     build:
       context: .
       target: web
+    env_file: .env
     environment:
     # OLLAMA_URL should point to your Ollama Server
-      - OLLAMA_URL=http://ollama:11434
+      - OLLAMA_URL=${OLLAMA_URL:-http://ollama:11434}
       - API_URL=http://server:3001
     depends_on:
       - server
