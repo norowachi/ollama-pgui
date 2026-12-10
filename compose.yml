@@ -1,35 +1,4 @@
 services:
-  ollama:
-    image: ollama/ollama
-    container_name: ollama
-    ports:
-      - 11434:11434
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: all
-    #           capabilities: [gpu]
-    volumes:
-      - ./ollama_data/:/root/.ollama
-
-  postgres:
-    image: postgres:17-alpine
-    container_name: ollama_gui_db
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ollama
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ollama}
-      POSTGRES_DB: ollama_gui
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ollama -d ollama_gui']
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
   server:
     container_name: ollama_gui_server
     build:
@@ -51,13 +20,29 @@ services:
       context: .
       target: web
     environment:
+    # OLLAMA_URL should point to your Ollama Server
       - OLLAMA_URL=http://ollama:11434
       - API_URL=http://server:3001
     depends_on:
-      - ollama
       - server
     ports:
       - 8080:80
 
+  postgres:
+    image: postgres:17-alpine
+    container_name: ollama_gui_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ollama
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ollama}
+      POSTGRES_DB: ollama_gui
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ollama -d ollama_gui']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      
 volumes:
   pgdata:
