@@ -49,3 +49,4 @@ coverage/
 
 # Orb portal metadata is specific to each running orb.
 .amp/portals/*
+.env

@@ -14,12 +14,50 @@ services:
     volumes:
       - ./ollama_data/:/root/.ollama
 
+  postgres:
+    image: postgres:17-alpine
+    container_name: ollama_gui_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ollama
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ollama}
+      POSTGRES_DB: ollama_gui
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ollama -d ollama_gui']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  server:
+    container_name: ollama_gui_server
+    build:
+      context: .
+      target: server
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://ollama:${POSTGRES_PASSWORD:-ollama}@postgres:5432/ollama_gui
+      AUTH_ENABLED: ${AUTH_ENABLED:-false}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+      TRUST_PROXY: 'true' # nginx sits in front and sets X-Forwarded-For
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   ollama-gui:
     container_name: ollama_gui
-    build: .
+    build:
+      context: .
+      target: web
     environment:
       - OLLAMA_URL=http://ollama:11434
+      - API_URL=http://server:3001
     depends_on:
       - ollama
+      - server
     ports:
       - 8080:80
+
+volumes:
+  pgdata:

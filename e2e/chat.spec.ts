@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { freshPage, send } from './helpers'
+import { freshPage, send, synced } from './helpers'
 
 test.describe('Ollama GUI', () => {
   test('sends a message, streams the reply and auto-titles the chat', async ({
@@ -78,6 +78,7 @@ test.describe('Ollama GUI', () => {
     await freshPage(page)
     await send(page, 'Remember me')
     await expect(page.getByTestId('ai-message')).toHaveAttribute('data-status', 'done')
+    await synced(page)
     await page.reload()
     await expect(page.getByTestId('user-message')).toContainText('Remember me')
     await expect(page.getByTestId('ai-message')).toContainText('Hello there!')

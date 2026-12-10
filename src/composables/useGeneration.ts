@@ -85,9 +85,9 @@ async function send(parts: Part[]): Promise<boolean> {
   if (!controller) return false
   let chatId = key
   try {
-    const chat = existing ?? (await chats.createChat(model, draftTitle(parts)))
+    const chat = existing ?? chats.createChat(model, draftTitle(parts))
     if (!existing) {
-      // Move the slot from the draft to the new chat
+      // Move the slot from the draft to the new chat, in the same tick the chat became active
       running.set(chat.id, running.get(DRAFT)!)
       running.delete(DRAFT)
       chatId = chat.id

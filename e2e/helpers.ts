@@ -118,16 +118,29 @@ export async function mockOllama(page: Page): Promise<Mock> {
   return mock
 }
 
+/**
+ * Empties the server-side history (e2e runs single-user against a throwaway database) and the
+ * browser's settings, then loads the app.
+ */
+export async function resetStorage(page: Page) {
+  await page.goto('/')
+  await page.request.delete('/_api/chats')
+  for (const preset of await (await page.request.get('/_api/presets')).json())
+    await page.request.delete(`/_api/presets?scope=${encodeURIComponent(preset.scope)}`)
+  await page.evaluate(() => localStorage.clear())
+}
+
 export async function freshPage(page: Page) {
   const mock = await mockOllama(page)
-  await page.goto('/')
-  await page.evaluate(async () => {
-    localStorage.clear()
-    for (const db of await indexedDB.databases()) indexedDB.deleteDatabase(db.name!)
-  })
+  await resetStorage(page)
   await page.reload()
   await expect(page.getByTestId('chat-textarea')).toBeVisible()
   return mock
+}
+
+/** Waits until every change has been saved to the server (nothing queued or in flight). */
+export async function synced(page: Page) {
+  await expect(page.locator('html')).toHaveAttribute('data-sync', 'idle')
 }
 
 export async function send(page: Page, text: string) {
@@ -208,27 +221,18 @@ export async function manualStreams(page: Page) {
   }
 }
 
-/** Row count in an IndexedDB object store, read directly. */
-export function countRows(page: Page, store: string, chatId?: string) {
-  return page.evaluate(
-    ([store, chatId]) =>
-      new Promise<number>((resolve, reject) => {
-        const open = indexedDB.open('ChatDatabase')
-        open.onerror = () => reject(open.error)
-        open.onsuccess = () => {
-          const tx = open.result.transaction(store as string, 'readonly')
-          const source = chatId
-            ? tx.objectStore(store as string).index('chatId')
-            : tx.objectStore(store as string)
-          const req = chatId ? source.count(chatId as string) : source.count()
-          req.onsuccess = () => {
-            resolve(req.result)
-            open.result.close()
-          }
-        }
-      }),
-    [store, chatId ?? null] as const,
-  )
+/** Number of stored messages, read straight from the API (optionally for one chat). */
+export async function countRows(
+  page: Page,
+  store: 'nodes' | 'conversations',
+  chatId?: string,
+) {
+  if (store === 'conversations')
+    return (await (await page.request.get('/_api/chats')).json()).length
+  if (chatId)
+    return (await (await page.request.get(`/_api/chats/${chatId}/nodes`)).json()).length
+  const { chats } = await (await page.request.get('/_api/maintenance/export')).json()
+  return chats.reduce((sum: number, c: { nodes: unknown[] }) => sum + c.nodes.length, 0)
 }
 
 export const activeChatId = (page: Page) =>

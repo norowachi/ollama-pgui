@@ -1,8 +1,5 @@
 import { useLocalStorage } from '@vueuse/core'
 import { computed, reactive, ref } from 'vue'
-import { plain } from '../db/plain'
-import { db } from '../db/schema'
-import { textOf } from '../domain/parts'
 import {
   activePath,
   indexNodes,
@@ -12,7 +9,13 @@ import {
 } from '../domain/thread'
 import type { Chat, GenerationSettings, MessageNode } from '../domain/types'
 import { uuid } from '../domain/uuid'
+import { getStore, type ChatChanges, type SearchHit } from '../storage'
+import { plain } from '../storage/plain'
 import { currentModel } from './useSettings'
+import { writes } from './useStorage'
+import { errorMessage, toast } from './useToasts'
+
+export type { SearchHit }
 
 const chats = ref<Chat[]>([])
 /** Empty string means the unsaved "new chat" draft; a chat row is created on first send. */
@@ -20,6 +23,8 @@ const activeChatId = useLocalStorage('ollama-gui:active-chat', '')
 /** Loaded message nodes per chat. Generation mutates these objects in place. */
 const nodeCache = reactive(new Map<string, Map<string, MessageNode>>())
 const loaded = ref(false)
+/** Why the chat list could not be loaded from the server, if it couldn't. */
+const loadError = ref<string | null>(null)
 /** Settings picked in the composer before the draft chat exists (e.g. the think toggle). */
 const draftSettings = ref<GenerationSettings | undefined>()
 
@@ -47,37 +52,39 @@ function onBeforeDelete(hook: DeleteHook) {
 }
 
 async function init() {
-  await repairInterrupted()
-  const rows = await db.conversations.toArray()
-  chats.value = rows
-  if (activeChatId.value && !rows.some((c) => c.id === activeChatId.value))
-    activeChatId.value = ''
-  if (activeChatId.value) await ensureNodes(activeChatId.value)
-  loaded.value = true
+  loadError.value = null
+  try {
+    // Don't read a stale list while our own writes are still on their way
+    await writes.flush(2000)
+    const store = getStore()
+    await store.repairInterrupted()
+    const rows = await store.listChats()
+    chats.value = rows
+    if (activeChatId.value && !rows.some((c) => c.id === activeChatId.value))
+      activeChatId.value = ''
+    if (activeChatId.value) await ensureNodes(activeChatId.value)
+    loaded.value = true
+  } catch (error) {
+    loadError.value = errorMessage(error)
+    throw error
+  }
 }
 
-/**
- * Replies still marked `streaming` at startup were cut off by a reload or closed tab. Mark them
- * aborted so they get their action bar back and can be regenerated.
- */
-async function repairInterrupted() {
-  const stuck = await db.nodes.filter((n) => n.status === 'streaming').toArray()
-  if (!stuck.length) return
-  for (const node of stuck) {
-    node.status = 'aborted'
-    for (const part of node.parts) {
-      if (part.type === 'reasoning' && part.durationMs === undefined) {
-        part.durationMs = 0
-        delete part.startedAt
-      }
-    }
-  }
-  await db.nodes.bulkPut(stuck)
+/** Forgets everything in memory without touching the server: sign-out, or a different user. */
+function reset() {
+  for (const hook of deleteHooks) hook(null)
+  chats.value = []
+  nodeCache.clear()
+  dirty.clear()
+  draftSettings.value = undefined
+  activeChatId.value = ''
+  loaded.value = false
+  loadError.value = null
 }
 
 async function ensureNodes(chatId: string) {
   if (nodeCache.has(chatId)) return nodeCache.get(chatId)!
-  const rows = await db.nodes.where('chatId').equals(chatId).toArray()
+  const rows = await getStore().listNodes(chatId)
   nodeCache.set(chatId, new Map(rows.map((n) => [n.id, n])))
   return nodeCache.get(chatId)!
 }
@@ -102,7 +109,12 @@ function getNode(chatId: string, nodeId: string) {
 }
 
 async function openChat(chatId: string) {
-  await ensureNodes(chatId)
+  try {
+    await ensureNodes(chatId)
+  } catch (error) {
+    toast(`Could not open chat: ${errorMessage(error)}`, 'error')
+    return
+  }
   draftSettings.value = undefined
   activeChatId.value = chatId
   const chat = getChat(chatId)
@@ -114,7 +126,50 @@ function newChat() {
   activeChatId.value = ''
 }
 
-async function createChat(model: string, title = 'New chat'): Promise<Chat> {
+// --- Persistence -------------------------------------------------------------------------
+// State changes in memory first; the save is queued and reads the latest state when it runs.
+
+/** Per chat, the fields changed since they were last sent, with a mark to detect re-edits. */
+const dirty = new Map<string, Map<keyof Chat, number>>()
+let mark = 0
+
+/** Saves only the fields that changed, so another tab's edit to a different field survives. */
+function persistChat(chatId: string, fields: (keyof Chat)[]) {
+  let marks = dirty.get(chatId)
+  if (!marks) dirty.set(chatId, (marks = new Map()))
+  for (const field of fields) marks.set(field, ++mark)
+  writes.enqueue(`chat:patch:${chatId}`, () => sendChatPatch(chatId), chatId)
+}
+
+async function sendChatPatch(chatId: string) {
+  const chat = getChat(chatId)
+  const marks = dirty.get(chatId)
+  if (!chat || !marks?.size) return
+  const sent = new Map(marks)
+  const changes: Record<string, unknown> = {}
+  for (const field of sent.keys()) changes[field] = chat[field]
+  await getStore().patchChat(chatId, changes as ChatChanges)
+  // A field edited again while the request was out keeps its newer mark and goes out next time
+  for (const [field, sentMark] of sent)
+    if (marks.get(field) === sentMark) marks.delete(field)
+}
+
+function persistNode(chatId: string, nodeId: string) {
+  writes.enqueue(
+    `node:put:${nodeId}`,
+    async () => {
+      const node = nodeCache.get(chatId)?.get(nodeId)
+      if (node) await getStore().putNode(node)
+    },
+    chatId,
+  )
+}
+
+/**
+ * Synchronous on purpose: the chat is active the moment this returns, so a caller that moves
+ * state keyed by chat id (generation's running slot) can do it in the same tick.
+ */
+function createChat(model: string, title = 'New chat'): Chat {
   const now = new Date()
   const chat: Chat = {
     id: uuid(),
@@ -126,10 +181,17 @@ async function createChat(model: string, title = 'New chat'): Promise<Chat> {
   }
   if (draftSettings.value) chat.settings = plain(draftSettings.value)
   draftSettings.value = undefined
-  await db.conversations.add(chat)
   nodeCache.set(chat.id, new Map())
   chats.value.push(chat)
   activeChatId.value = chat.id
+  writes.enqueue(
+    `chat:put:${chat.id}`,
+    async () => {
+      const current = getChat(chat.id)
+      if (current) await getStore().putChat(current)
+    },
+    chat.id,
+  )
   return getChat(chat.id)!
 }
 
@@ -137,7 +199,7 @@ async function updateChat(chatId: string, changes: Partial<Omit<Chat, 'id'>>) {
   const chat = getChat(chatId)
   if (!chat) return
   Object.assign(chat, changes)
-  await db.conversations.put(plain(chat))
+  persistChat(chatId, Object.keys(changes) as (keyof Chat)[])
 }
 
 const renameChat = (chatId: string, title: string) =>
@@ -157,27 +219,25 @@ async function toggleArchive(chatId: string) {
 }
 
 // In-memory state goes first: a generation that is finishing checks getChat() before saving,
-// so it can't write rows back after the database delete.
+// so it can't write rows back after the delete.
 async function deleteChat(chatId: string) {
   for (const hook of deleteHooks) hook(chatId)
   chats.value = chats.value.filter((c) => c.id !== chatId)
   nodeCache.delete(chatId)
+  dirty.delete(chatId)
   if (activeChatId.value === chatId) newChat()
-  await db.transaction('rw', db.conversations, db.nodes, async () => {
-    await db.nodes.where('chatId').equals(chatId).delete()
-    await db.conversations.delete(chatId)
-  })
+  writes.dropWhere((op) => op.group === chatId)
+  writes.enqueue(`chat:del:${chatId}`, () => getStore().deleteChat(chatId))
 }
 
 async function deleteAllChats() {
   for (const hook of deleteHooks) hook(null)
   chats.value = []
   nodeCache.clear()
+  dirty.clear()
   newChat()
-  await db.transaction('rw', db.conversations, db.nodes, async () => {
-    await db.nodes.clear()
-    await db.conversations.clear()
-  })
+  writes.dropWhere((op) => op.key.startsWith('chat:') || op.key.startsWith('node:'))
+  writes.enqueue('chat:del-all', () => getStore().deleteAllChats())
 }
 
 async function setModel(model: string) {
@@ -193,16 +253,17 @@ async function setLeaf(chatId: string, leafId: string | null) {
   await updateChat(chatId, { activeLeafId: leafId })
 }
 
-/** Adds a node to cache and DB and returns the reactive cached copy. */
+/** Adds a node to cache and queues its save; returns the reactive cached copy. */
 async function addNode(node: MessageNode): Promise<MessageNode> {
   const nodes = await ensureNodes(node.chatId)
   nodes.set(node.id, node)
-  await db.nodes.add(plain(node))
+  persistNode(node.chatId, node.id)
   return nodes.get(node.id)!
 }
 
+/** Queues a save of the node's current state; repeated calls while one waits collapse into one. */
 async function saveNode(node: MessageNode) {
-  await db.nodes.put(plain(node))
+  persistNode(node.chatId, node.id)
 }
 
 /** Deletes a node and its descendants, moving the leaf to a surviving branch. */
@@ -211,26 +272,29 @@ async function deleteBranch(chatId: string, nodeId: string) {
   const node = index.byId.get(nodeId)
   if (!node) return
   const ids = subtreeIds(index, nodeId)
-  await db.nodes.bulkDelete(ids)
+  const gone = new Set(ids.map((id) => `node:put:${id}`))
+  writes.dropWhere((op) => gone.has(op.key))
+  // The server deletes everything below the node too
+  writes.enqueue(`node:del:${nodeId}`, () => getStore().deleteNode(nodeId), chatId)
   const nodes = nodeCache.get(chatId)
   for (const id of ids) nodes?.delete(id)
   await setLeaf(chatId, newestLeaf(chatIndex(chatId), node.parentId))
 }
 
-/** Copies the path up to `nodeId` into a new chat (ChatGPT's "Branch in new chat"). */
 /** Settings for the active chat, or the draft's pending settings. */
 async function setActiveSettings(settings: GenerationSettings | undefined) {
   if (activeChat.value) await setChatSettings(activeChat.value.id, settings)
   else draftSettings.value = settings
 }
 
+/** Copies the path up to `nodeId` into a new chat (ChatGPT's "Branch in new chat"). */
 async function branchToNewChat(chatId: string, nodeId: string) {
   const source = getChat(chatId)
   if (!source) return
   const path = activePath(chatIndex(chatId), nodeId)
   const pending = draftSettings.value
   draftSettings.value = undefined
-  const chat = await createChat(source.model, `${source.title} (branch)`)
+  const chat = createChat(source.model, `${source.title} (branch)`)
   draftSettings.value = pending
   let parentId: string | null = null
   const nodes = path.map((n) => {
@@ -243,8 +307,17 @@ async function branchToNewChat(chatId: string, nodeId: string) {
     parentId = copy.id
     return copy
   })
-  await db.nodes.bulkAdd(nodes)
   nodeCache.set(chat.id, new Map(nodes.map((n) => [n.id, n])))
+  const ids = nodes.map((n) => n.id)
+  writes.enqueue(
+    `node:bulk:${chat.id}`,
+    async () => {
+      const cache = nodeCache.get(chat.id)
+      const live = ids.map((id) => cache?.get(id)).filter((n): n is MessageNode => !!n)
+      if (live.length) await getStore().putNodes(live)
+    },
+    chat.id,
+  )
   await updateChat(chat.id, {
     activeLeafId: parentId,
     settings: source.settings ? plain(source.settings) : undefined,
@@ -254,43 +327,17 @@ async function branchToNewChat(chatId: string, nodeId: string) {
   await openChat(chat.id)
 }
 
-export interface SearchHit {
-  chatId: string
-  nodeId: string
-  title: string
-  snippet: string
-}
-
-/** Full-text search across message text. Scans the table; fine for local-sized histories. */
+/** Full-text search across message text, done by the database. */
 async function searchMessages(query: string, limit = 30): Promise<SearchHit[]> {
-  const q = query.trim().toLowerCase()
+  const q = query.trim()
   if (q.length < 2) return []
-  const hits: SearchHit[] = []
-  await db.nodes
-    .filter((n) => textOf(n.parts).toLowerCase().includes(q))
-    .until(() => hits.length >= limit)
-    .each((n) => {
-      const chat = getChat(n.chatId)
-      if (!chat) return
-      hits.push({
-        chatId: n.chatId,
-        nodeId: n.id,
-        title: chat.title,
-        snippet: snippet(textOf(n.parts), q),
-      })
-    })
-  return hits
-}
-
-function snippet(text: string, q: string, radius = 60) {
-  const at = text.toLowerCase().indexOf(q)
-  const start = Math.max(0, at - radius)
-  const end = Math.min(text.length, at + q.length + radius)
-  return (
-    (start ? '…' : '') +
-    text.slice(start, end).replace(/\s+/g, ' ') +
-    (end < text.length ? '…' : '')
-  )
+  try {
+    // Make sure a message sent a moment ago is searchable
+    await writes.flush(1000)
+    return await getStore().search(q, limit)
+  } catch {
+    return []
+  }
 }
 
 /** Opens a chat with the branch containing `nodeId` visible. */
@@ -303,6 +350,7 @@ export function useChats() {
   return {
     chats,
     loaded,
+    loadError,
     activeChatId,
     activeChat,
     activeIndex,
@@ -311,6 +359,7 @@ export function useChats() {
     draftSettings,
     setActiveSettings,
     init,
+    reset,
     onBeforeDelete,
     activePath: chatPath,
     ensureNodes,

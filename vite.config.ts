@@ -25,6 +25,8 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        // Never answer a navigation to the APIs (e.g. opening an export URL) with the app shell
+        navigateFallbackDenylist: [/^\/_api\//, /^\/api\//],
       },
     }),
   ],
@@ -42,16 +44,23 @@ export default defineConfig({
     },
   },
   server: {
-    // IndexedDB is per origin: a port change looks like lost history (#58)
+    // Fixed port: the session cookie and localStorage settings are per origin
     port: 5173,
     strictPort: true,
-    proxy: process.env.VITE_NO_PROXY
-      ? {}
-      : {
-          '/api': {
-            target: 'http://127.0.0.1:11434',
-            changeOrigin: true,
-          },
-        },
+    proxy: {
+      // The chat history API (PostgreSQL). Start it with `bun run dev:server`.
+      '/_api': {
+        target: process.env.API_URL || 'http://127.0.0.1:3001',
+        changeOrigin: true,
+      },
+      ...(process.env.VITE_NO_PROXY
+        ? {}
+        : {
+            '/api': {
+              target: 'http://127.0.0.1:11434',
+              changeOrigin: true,
+            },
+          }),
+    },
   },
 })

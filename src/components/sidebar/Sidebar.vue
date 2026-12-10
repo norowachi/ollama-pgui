@@ -3,6 +3,7 @@ import {
   IconArchive,
   IconBox,
   IconChevronRight,
+  IconCloudOff,
   IconDots,
   IconEdit,
   IconFileDownload,
@@ -16,6 +17,7 @@ import {
 } from '@tabler/icons-vue'
 import { computed, nextTick, ref } from 'vue'
 import { useChats } from '../../composables/useChats'
+import { useStorage } from '../../composables/useStorage'
 import { confirmAction } from '../../composables/useConfirm'
 import { useGeneration } from '../../composables/useGeneration'
 import { useModels } from '../../composables/useModels'
@@ -31,6 +33,7 @@ import MenuItem from '../ui/MenuItem.vue'
 const chats = useChats()
 const generation = useGeneration()
 const models = useModels()
+const storage = useStorage()
 
 const filter = ref('')
 const showArchived = ref(false)
@@ -278,6 +281,25 @@ async function remove(chat: Chat) {
     </nav>
 
     <div class="border-border flex-none space-y-0.5 border-t p-2">
+      <button
+        v-if="storage.state.status === 'offline' || storage.state.status === 'paused'"
+        type="button"
+        class="text-red hover:bg-hover flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px]"
+        data-testid="sync-warning"
+        @click="
+          storage.state.status === 'offline' ? storage.retryNow() : openModal('settings')
+        "
+      >
+        <IconCloudOff :size="16" class="flex-none" />
+        <span class="min-w-0 flex-1">
+          {{
+            storage.state.status === 'offline'
+              ? 'Not saved: server unreachable'
+              : 'Sign in to save changes'
+          }}
+        </span>
+        <span class="text-[11px]">{{ storage.state.pending }}</span>
+      </button>
       <button
         type="button"
         class="hover:bg-hover text-text flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[12.5px]"

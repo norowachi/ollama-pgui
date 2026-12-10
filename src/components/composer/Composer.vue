@@ -8,7 +8,7 @@ import {
   IconX,
 } from '@tabler/icons-vue'
 import { useTextareaAutosize } from '@vueuse/core'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useChats } from '../../composables/useChats'
 import { useGeneration } from '../../composables/useGeneration'
 import { useModels } from '../../composables/useModels'
@@ -37,8 +37,16 @@ const composing = ref(false)
 
 const chatId = computed(() => chats.activeChat.value?.id)
 const busy = computed(() => generation.isGenerating(chatId.value))
+/**
+ * Chats and the model list load over the network. Until both have arrived, sending would use a
+ * missing model, or race the initial chat list and lose the chat it just created.
+ */
+const ready = computed(() => chats.loaded.value && models.connection.value !== 'unknown')
 const canSend = computed(
-  () => !!(input.value.trim() || files.value.length) && !!chats.activeModel.value,
+  () =>
+    ready.value &&
+    !!(input.value.trim() || files.value.length) &&
+    !!chats.activeModel.value,
 )
 
 const info = computed(() => models.info.get(chats.activeModel.value))
@@ -156,7 +164,9 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
-function focus() {
+async function focus() {
+  // A disabled textarea can't take focus; wait for it to be re-enabled in the DOM
+  await nextTick()
   textarea.value?.focus()
 }
 
@@ -212,10 +222,13 @@ defineExpose({ focus })
         v-model="input"
         rows="1"
         class="text-text placeholder:text-text-muted block max-h-[40vh] min-h-[52px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] leading-relaxed outline-none"
+        :disabled="!ready"
         :placeholder="
-          chats.activeModel.value
-            ? `Message ${chats.activeModel.value}`
-            : 'Select a model to start'
+          !ready
+            ? 'Loading…'
+            : chats.activeModel.value
+              ? `Message ${chats.activeModel.value}`
+              : 'Select a model to start'
         "
         aria-label="Message"
         data-testid="chat-textarea"

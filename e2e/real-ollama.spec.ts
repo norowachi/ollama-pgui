@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { resetStorage } from './helpers'
 
 /**
  * Smoke tests against a real Ollama (through the dev server's /api proxy). Skipped unless
@@ -17,11 +18,7 @@ test.skip(!process.env.OLLAMA_REAL, 'set OLLAMA_REAL=1 to run against a real Oll
 test.describe.configure({ timeout: 240_000 })
 
 async function start(page: Page, model: string) {
-  await page.goto('/')
-  await page.evaluate(async () => {
-    localStorage.clear()
-    for (const db of await indexedDB.databases()) indexedDB.deleteDatabase(db.name!)
-  })
+  await resetStorage(page)
   await page.reload()
   await page.getByTestId('model-select').click()
   await page.getByTestId(`model-option-${model}`).click()

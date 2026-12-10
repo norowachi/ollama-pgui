@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Storage**: Chats, messages and generation presets are now stored in PostgreSQL by a new API server (`server/`, Hono on Node) instead of the browser's IndexedDB. History is shared across browsers and devices and no longer depends on the origin or on the browser keeping site data.
+- **Saving**: Changes are applied in the UI immediately and written through an ordered queue. A streaming reply costs one request per interval, writes are retried with backoff while the server is unreachable, and closing or reloading with unsaved changes asks first.
+- **Search** (⌘K) now runs in the database, using a trigram index when `pg_trgm` is available.
+- **Docker**: `compose.yml` now runs PostgreSQL, the API and the GUI next to Ollama. The Dockerfile has `web` (default) and `server` targets, and a `-server` image is published next to the web image.
+- **Dev server**: forwards `/_api` to the history API (`bun run dev:server`).
+
+### Added
+
+- **Accounts (optional)**: `AUTH_ENABLED=true` adds username and password sign-in with private per-user history, hashed passwords (scrypt), hashed session tokens in an HttpOnly cookie, login rate limiting, optional closed registration (`ALLOW_REGISTRATION=false`) and `user:create` / `user:password` commands. The first account adopts history created in single-user mode.
+- **nginx**: Ollama's `/api/` requires a valid session when accounts are on.
+- **Robustness**: text a database can't store (NUL characters, unpaired surrogates) is repaired instead of failing the save, over-long titles are shortened, and a request the server rejects as a bug (HTTP 500) is reported once instead of being retried forever in front of every later save. Only unreachable or briefly unavailable servers (network errors, 408, 429, 502, 503, 504) are retried.
+- **Sync status**: a warning in the sidebar and a status line in Settings → Data show when changes are waiting to be saved, with a Retry button.
+- **Migration**: Settings → Data offers "Copy to server" when the browser still holds chats from earlier versions. The browser copy is left untouched, and chats that were already copied are skipped if you run it again.
+- **CI**: the test job runs against a PostgreSQL service; Playwright runs a single-user and an accounts-enabled stack.
+
+### Removed
+
+- IndexedDB as the primary store. Dexie remains only to read old browser data for the one-time import.
+
 ## [2.0.8] - 2026-12-07
 
 ### Changed

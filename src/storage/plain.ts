@@ -1,6 +1,6 @@
 import { isProxy, toRaw } from 'vue'
 
-/** Deep-unwraps Vue proxies so values survive IndexedDB's structured clone. */
+/** Deep copy that unwraps Vue proxies, so a snapshot can't change under the caller. */
 export function plain<T>(value: T): T {
   const raw = isProxy(value) ? toRaw(value) : value
   if (Array.isArray(raw)) return raw.map(plain) as T

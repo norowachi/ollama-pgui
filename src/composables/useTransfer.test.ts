@@ -1,6 +1,7 @@
-import 'fake-indexeddb/auto'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { db } from '../db/schema'
+import { setStore } from '../storage'
+import { MemoryChatStore } from '../storage/memory'
+import { writes } from './useStorage'
 import { useChats } from './useChats'
 import { chatToMarkdown, exportAll, importData } from './useTransfer'
 
@@ -8,6 +9,16 @@ vi.stubGlobal(
   'fetch',
   vi.fn(async () => new Response('{}')),
 )
+
+const store = new MemoryChatStore()
+setStore(store)
+/** Waits for queued saves to reach the store, then returns what was stored. */
+const saved = async () => {
+  await writes.flush()
+  return store
+}
+const nodesOf = async (chatId: string) =>
+  [...(await saved()).nodes.values()].filter((n) => n.chatId === chatId)
 
 const chats = useChats()
 
@@ -57,7 +68,7 @@ describe('import', () => {
     expect(await importData(v2File())).toBe(1)
     const [chat] = chats.chats.value
     expect(chat.id).not.toBe('c1')
-    const nodes = await db.nodes.where('chatId').equals(chat.id).toArray()
+    const nodes = await nodesOf(chat.id)
     const user = nodes.find((n) => n.role === 'user')!
     const reply = nodes.find((n) => n.role === 'assistant')!
     expect(reply.parentId).toBe(user.id)
@@ -70,7 +81,7 @@ describe('import', () => {
     await importData(v2File())
     await importData(v2File())
     expect(chats.chats.value).toHaveLength(2)
-    expect(await db.nodes.count()).toBe(4)
+    expect((await saved()).nodes.size).toBe(4)
   })
 
   it('imports v1 arrays, turning the leading system message into the system prompt', async () => {
@@ -96,7 +107,7 @@ describe('import', () => {
       model: 'mistral',
       settings: { systemPrompt: 'Be brief' },
     })
-    const nodes = await db.nodes.where('chatId').equals(chat.id).toArray()
+    const nodes = await nodesOf(chat.id)
     expect(nodes.find((n) => n.role === 'assistant')?.parts.map((p) => p.type)).toEqual([
       'reasoning',
       'text',
@@ -125,7 +136,7 @@ describe('import', () => {
     })
     file.chats.push(null as never)
     await importData(file)
-    const nodes = await db.nodes.toArray()
+    const nodes = [...(await saved()).nodes.values()]
     expect(nodes).toHaveLength(1)
     expect(nodes[0].parts).toEqual([{ type: 'text', text: '' }])
     expect(nodes[0].status).toBe('aborted')
@@ -148,7 +159,7 @@ describe('export', () => {
     await chats.deleteAllChats()
     await importData(JSON.parse(JSON.stringify(exported)))
     expect(chats.chats.value[0].title).toBe('Imported')
-    expect(await db.nodes.count()).toBe(2)
+    expect((await saved()).nodes.size).toBe(2)
   })
 
   it('exports the visible branch as Markdown', async () => {

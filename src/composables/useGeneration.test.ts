@@ -1,6 +1,7 @@
-import 'fake-indexeddb/auto'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { db } from '../db/schema'
+import { setStore } from '../storage'
+import { MemoryChatStore } from '../storage/memory'
+import { writes } from './useStorage'
 import type { MessageNode } from '../domain/types'
 import { textOf } from '../domain/parts'
 import { siblings } from '../domain/thread'
@@ -64,6 +65,16 @@ vi.stubGlobal(
   }),
 )
 
+const store = new MemoryChatStore()
+setStore(store)
+/** Waits for queued saves to reach the store, then returns what was stored. */
+const saved = async () => {
+  await writes.flush()
+  return store
+}
+const nodesOf = async (chatId: string) =>
+  [...(await saved()).nodes.values()].filter((n) => n.chatId === chatId)
+
 const chats = useChats()
 const gen = useGeneration()
 const text = (t: string) => [{ type: 'text' as const, text: t }]
@@ -94,7 +105,7 @@ describe('generation', () => {
     expect(thread.map((n) => n.role)).toEqual(['user', 'assistant'])
     expect(textOf(thread[1].parts)).toBe('Hello')
     expect(thread[1]).toMatchObject({ status: 'done', meta: { evalTokens: 2 } })
-    const stored = await db.nodes.get(thread[1].id)
+    const stored = (await saved()).nodes.get(thread[1].id)
     expect(textOf(stored!.parts)).toBe('Hello')
   })
 
@@ -111,7 +122,7 @@ describe('generation', () => {
     await sending
     const reply = chats.activeThread.value[1]
     expect(reply.status).toBe('aborted')
-    expect(textOf((await db.nodes.get(reply.id))!.parts)).toBe('Partial ')
+    expect(textOf((await saved()).nodes.get(reply.id)!.parts)).toBe('Partial ')
     expect(gen.isGenerating(chatId)).toBe(false)
   })
 
@@ -132,8 +143,8 @@ describe('generation', () => {
 
     hold.resolve()
     await sendingA
-    const nodesA = await db.nodes.where('chatId').equals(chatA).toArray()
-    const nodesB = await db.nodes.where('chatId').equals(chatB).toArray()
+    const nodesA = await nodesOf(chatA)
+    const nodesB = await nodesOf(chatB)
     expect(nodesA.map((n) => textOf(n.parts)).sort()).toEqual(['Chat A', 'for A'])
     expect(nodesB.map((n) => textOf(n.parts)).sort()).toEqual(['Chat B', 'for B'])
   })
@@ -187,9 +198,10 @@ describe('generation edge cases', () => {
     expect(chats.activeThread.value.map((n) => textOf(n.parts))).toEqual(['one', 'ok'])
   })
 
-  it('blocks a draft double-send before the chat row exists', async () => {
+  it('blocks a draft double-send in the same tick as the first', async () => {
     const first = gen.send(text('a'))
-    expect(gen.isGenerating(undefined)).toBe(true)
+    // The chat became active synchronously and already owns the running slot
+    expect(gen.isGenerating(chats.activeChatId.value)).toBe(true)
     expect(await gen.send(text('b'))).toBe(false)
     await first
     expect(chats.chats.value).toHaveLength(1)
@@ -220,7 +232,7 @@ describe('generation edge cases', () => {
     hold.resolve()
     await sending
     await tick()
-    expect(await db.nodes.where('chatId').equals(chatId).count()).toBe(0)
+    expect(await nodesOf(chatId)).toHaveLength(0)
     expect(gen.isGenerating(chatId)).toBe(false)
   })
 
@@ -239,12 +251,13 @@ describe('generation edge cases', () => {
   it('repairs replies left streaming by a reload', async () => {
     await gen.send(text('hi'))
     const reply = chats.activeThread.value.at(-1)!
-    await db.nodes.update(reply.id, {
+    // Simulate the tab closing mid-stream: the server still has the reply marked streaming
+    Object.assign((await saved()).nodes.get(reply.id)!, {
       status: 'streaming',
       parts: [{ type: 'reasoning', text: 'x', startedAt: 1 }],
     } as Partial<MessageNode>)
     await chats.init()
-    const stored = await db.nodes.get(reply.id)
+    const stored = store.nodes.get(reply.id)
     expect(stored?.status).toBe('aborted')
     expect(stored?.parts[0]).toMatchObject({ durationMs: 0 })
   })

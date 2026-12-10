@@ -1,8 +1,20 @@
 <script setup lang="ts">
-import { IconDownload, IconTrash, IconUpload } from '@tabler/icons-vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import {
+  IconDatabaseImport,
+  IconDownload,
+  IconLogout,
+  IconTrash,
+  IconUpload,
+} from '@tabler/icons-vue'
+import { computed, ref, watch } from 'vue'
+import { useAccount } from '../../composables/useAccount'
 import { useChats } from '../../composables/useChats'
 import { confirmAction } from '../../composables/useConfirm'
+import {
+  dismissLegacy,
+  importLegacy,
+  legacyCount,
+} from '../../composables/useLegacyImport'
 import { useModels } from '../../composables/useModels'
 import {
   autoTitle,
@@ -15,6 +27,7 @@ import {
   theme,
   type Theme,
 } from '../../composables/useSettings'
+import { useStorage } from '../../composables/useStorage'
 import { errorMessage, toast } from '../../composables/useToasts'
 import { downloadFile, exportAll, importData } from '../../composables/useTransfer'
 import { closeModal, modal } from '../../composables/useUi'
@@ -25,6 +38,8 @@ import CorsHelp from './CorsHelp.vue'
 
 const chats = useChats()
 const models = useModels()
+const account = useAccount()
+const storage = useStorage()
 const open = computed(() => modal.value === 'settings')
 
 // Connection
@@ -111,27 +126,39 @@ const customInvalid = computed(
 )
 
 // Data
-const persisted = ref<boolean | null>(null)
-onMounted(async () => {
-  persisted.value = (await navigator.storage?.persisted?.()) ?? null
-})
-async function requestPersist() {
-  persisted.value = (await navigator.storage?.persist?.()) ?? false
-  toast(
-    persisted.value
-      ? 'Storage is now persistent'
-      : 'The browser declined persistent storage',
-    persisted.value ? 'success' : 'info',
-  )
+const importing = ref(false)
+async function doLegacyImport() {
+  importing.value = true
+  try {
+    const count = await importLegacy()
+    toast(`Copied ${count} chat${count === 1 ? '' : 's'} to the server`, 'success')
+  } catch (error) {
+    toast(`Import failed: ${errorMessage(error)}`, 'error')
+  } finally {
+    importing.value = false
+  }
+}
+
+async function signOut() {
+  try {
+    await account.signOut()
+    closeModal('settings')
+  } catch (error) {
+    toast(`Could not sign out: ${errorMessage(error)}`, 'error')
+  }
 }
 
 async function doExport() {
-  const data = await exportAll()
-  downloadFile(
-    `ollama-gui-${new Date().toISOString().slice(0, 10)}.json`,
-    JSON.stringify(data, null, 2),
-    'application/json',
-  )
+  try {
+    const data = await exportAll()
+    downloadFile(
+      `ollama-gui-${new Date().toISOString().slice(0, 10)}.json`,
+      JSON.stringify(data, null, 2),
+      'application/json',
+    )
+  } catch (error) {
+    toast(`Export failed: ${errorMessage(error)}`, 'error')
+  }
 }
 
 const importInput = ref<HTMLInputElement>()
@@ -151,8 +178,9 @@ async function doImport(event: Event) {
 async function wipe() {
   const ok = await confirmAction({
     title: 'Delete all chats?',
-    message:
-      'Every chat and message stored in this browser will be deleted. Export first if you want a backup.',
+    message: account.signedIn.value
+      ? 'Every chat and message in your account will be deleted from the server. Export first if you want a backup.'
+      : 'Every chat and message stored on the server will be deleted. Export first if you want a backup.',
     confirmLabel: 'Delete everything',
     danger: true,
   })
@@ -161,13 +189,38 @@ async function wipe() {
     toast('All chats deleted', 'success')
   }
 }
-
-const origin = location.origin
 </script>
 
 <template>
   <Modal :open="open" title="Settings" width="560px" @close="closeModal('settings')">
     <div class="divide-border divide-y">
+      <section
+        v-if="account.signedIn.value"
+        class="space-y-2 p-4"
+        data-testid="account-section"
+      >
+        <h3 class="text-text-muted text-[11px] font-semibold tracking-wide uppercase">
+          Account
+        </h3>
+        <div class="flex items-center justify-between gap-4">
+          <span class="text-text text-[12.5px]">
+            Signed in as
+            <strong class="font-semibold" data-testid="account-name">
+              {{ account.user.value?.username }}
+            </strong>
+          </span>
+          <button
+            type="button"
+            class="border-border hover:bg-hover flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px]"
+            data-testid="sign-out"
+            @click="signOut"
+          >
+            <IconLogout :size="15" />
+            Sign out
+          </button>
+        </div>
+      </section>
+
       <section class="space-y-2 p-4">
         <h3 class="text-text-muted text-[11px] font-semibold tracking-wide uppercase">
           Connection
@@ -314,30 +367,76 @@ const origin = location.origin
           Data
         </h3>
         <p class="text-text-secondary text-[12px] leading-relaxed">
-          Chats are stored only in this browser, for
-          <code class="bg-hover rounded px-1">{{ origin }}</code>
-          . A different address, port, browser or private window starts with an empty
-          history. Export to move chats between them.
+          Chats are stored in PostgreSQL by the Ollama GUI server{{
+            account.signedIn.value ? ', in your account' : ''
+          }}, so they are the same in every browser and device that opens this server.
         </p>
         <div
-          v-if="persisted !== null"
           class="flex items-center justify-between gap-4 text-[12.5px]"
+          data-testid="sync-status"
         >
-          <span>
-            {{
-              persisted
-                ? 'Persistent storage is on'
-                : 'The browser may clear storage when space runs low'
-            }}
+          <span
+            :class="
+              storage.state.status === 'offline' ? 'text-red' : 'text-text-secondary'
+            "
+          >
+            <template v-if="storage.state.status === 'offline'">
+              Server unreachable · {{ storage.state.pending }} change{{
+                storage.state.pending === 1 ? '' : 's'
+              }}
+              waiting to be saved
+            </template>
+            <template v-else-if="storage.state.status === 'paused'">
+              Signed out · {{ storage.state.pending }} change{{
+                storage.state.pending === 1 ? '' : 's'
+              }}
+              waiting to be saved
+            </template>
+            <template v-else-if="storage.state.status === 'saving'">Saving…</template>
+            <template v-else>All changes saved</template>
           </span>
           <button
-            v-if="!persisted"
+            v-if="storage.state.status === 'offline'"
             type="button"
             class="border-border hover:bg-hover rounded-lg border px-3 py-1 text-[12px]"
-            @click="requestPersist"
+            @click="storage.retryNow()"
           >
-            Keep data
+            Retry now
           </button>
+        </div>
+        <div
+          v-if="legacyCount > 0"
+          class="bg-list border-border space-y-2 rounded-lg border p-3"
+          data-testid="legacy-import"
+        >
+          <p class="text-text text-[12.5px]">
+            This browser still holds {{ legacyCount }} chat{{
+              legacyCount === 1 ? '' : 's'
+            }}
+            from before chats moved to the server.
+          </p>
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="bg-accent flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+              :disabled="importing"
+              data-testid="legacy-import-btn"
+              @click="doLegacyImport"
+            >
+              <IconDatabaseImport :size="15" />
+              {{ importing ? 'Copying…' : 'Copy to server' }}
+            </button>
+            <button
+              type="button"
+              class="text-text-secondary hover:bg-hover rounded-lg px-3 py-1.5 text-[12.5px]"
+              @click="dismissLegacy"
+            >
+              Don't ask again
+            </button>
+          </div>
+          <p class="text-text-muted text-[11.5px]">
+            The copy in this browser is left untouched.
+          </p>
         </div>
         <div class="flex flex-wrap gap-2">
           <button

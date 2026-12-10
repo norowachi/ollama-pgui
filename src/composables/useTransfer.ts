@@ -1,4 +1,3 @@
-import { db } from '../db/schema'
 import {
   convertLegacyChat,
   toDate,
@@ -9,7 +8,9 @@ import { textOf } from '../domain/parts'
 import { activePath, indexNodes } from '../domain/thread'
 import type { Chat, MessageNode, Part } from '../domain/types'
 import { uuid } from '../domain/uuid'
+import { getStore } from '../storage'
 import { useChats } from './useChats'
+import { writes } from './useStorage'
 
 const FORMAT = 'ollama-gui'
 const VERSION = 2
@@ -22,19 +23,15 @@ interface ExportFile {
 }
 
 export async function exportAll(): Promise<ExportFile> {
-  const chats = await db.conversations.orderBy('updatedAt').reverse().toArray()
-  const nodes = await db.nodes.toArray()
-  const byChat = new Map<string, MessageNode[]>()
-  for (const node of nodes) {
-    const list = byChat.get(node.chatId)
-    if (list) list.push(node)
-    else byChat.set(node.chatId, [node])
-  }
+  // Include anything still waiting to be saved
+  await writes.flush(3000)
+  const chats = await getStore().exportAll()
+  chats.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
   return {
     format: FORMAT,
     version: VERSION,
     exportedAt: new Date().toISOString(),
-    chats: chats.map((chat) => ({ ...chat, nodes: byChat.get(chat.id) ?? [] })),
+    chats,
   }
 }
 
@@ -59,10 +56,7 @@ export async function importData(data: unknown): Promise<number> {
   }
   if (!converted.length) throw new Error('The file contains no chats.')
 
-  await db.transaction('rw', db.conversations, db.nodes, async () => {
-    await db.conversations.bulkAdd(converted.map((c) => c.chat))
-    await db.nodes.bulkAdd(converted.flatMap((c) => c.nodes))
-  })
+  await getStore().importChats(converted.map(({ chat, nodes }) => ({ ...chat, nodes })))
   await chats.init()
   return converted.length
 }
